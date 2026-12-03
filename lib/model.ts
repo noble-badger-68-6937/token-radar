@@ -32,6 +32,24 @@
 // clamped because the snapshot's largest seven-day move is over +4,000%,
 // which would otherwise let one week carry the whole board.
 
+// The scoring math lives in ./weights.ts and the board's selection and
+// order in ./ranking.ts; this file keeps the row shapes, the farm plans
+// and the dashboard's data, and delegates the model to them.
+import { protocolAgeDays, roundTo, scoreProtocol } from './weights.ts';
+import {
+  collectCandidates,
+  isPreTokenProtocol,
+  isRankableProtocol,
+  missingWatchlistSlugs,
+  rankScored,
+  scoreCandidates,
+  validateBoardOrder,
+} from './ranking.ts';
+
+/** The pre-token and rankable predicates, kept as this module's own exports. */
+export const isPreToken = isPreTokenProtocol;
+export const isRankable = isRankableProtocol;
+
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
   slug: string;
@@ -175,20 +193,12 @@ export class SnapshotError extends Error {
   }
 }
 
-const DAY_MS = 86_400_000;
-
-/** A finite number, else `fallback`. */
-function finite(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
-
-/** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
+/**
+ * A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad.
+ * The arithmetic lives in ./weights.ts, beside the maturity math that uses it.
+ */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
-  if (listedAt === null) return null;
-  const a = Date.parse(`${asOf}T00:00:00Z`);
-  const b = Date.parse(`${listedAt}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-  return Math.max(0, Math.floor((a - b) / DAY_MS));
+  return protocolAgeDays(asOf, listedAt);
 }
 
 /** The four multipliers and the implied value one protocol gets under `model`. */
@@ -197,109 +207,56 @@ export function impliedValue(
   asOf: string,
   model: ModelConstants,
 ): { implied: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; age: number | null } {
-  const age = ageDays(asOf, protocol.listed_at);
-  const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult =
-    model.maturity_floor +
-    (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const extraChains = Math.min(Math.max(protocol.chains.length - 1, 0), model.chain_bonus_cap);
-  const chainMult = 1 + extraChains * model.chain_bonus;
-  const base = protocol.tvl_usd * model.base_multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult));
-  return { implied, growthPct, growthMult, maturityMult, chainMult, age };
+  const scored = scoreProtocol(protocol, asOf, model);
+  return {
+    implied: scored.implied,
+    growthPct: scored.growthPct,
+    growthMult: scored.growthMult,
+    maturityMult: scored.maturityMult,
+    chainMult: scored.chainMult,
+    age: scored.age,
+  };
 }
 
-/** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
-const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
-
-/** A whole word wrapped, staked or staking anywhere in the name. */
-const WRAPPED_OR_STAKED = /\b(wrapped|staked|staking)\b/i;
-
-/** Categories that are a wrapped, staked or bridged product of a token that already trades. */
-const EXCLUDED_CATEGORIES = new Set([
-  'Bridge',
-  'Canonical Bridge',
-  'Liquid Staking',
-  'Liquid Restaking',
-  'Restaked BTC',
-  'CEX',
-]);
-
-/** Exchange names a protocol name must not begin with. */
-const EXCHANGE_PREFIXES = ['Binance', 'Coinbase', 'Bybit', 'Kraken', 'Bitget', 'OKX', 'Bitfinex', 'Gemini'];
-
-/** Whether a protocol records no token at all. */
-export function isPreToken(p: SnapshotProtocol): boolean {
-  return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
-}
-
-/** Whether a protocol is one the board may rank: pre-token and not a wrapped, staked or bridged product. */
-export function isRankable(p: SnapshotProtocol): boolean {
-  if (!isPreToken(p)) return false;
-  if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return false;
-  if (VERSIONED.test(p.name)) return false;
-  if (WRAPPED_OR_STAKED.test(p.name)) return false;
-  if (EXCHANGE_PREFIXES.some((x) => p.name.startsWith(x))) return false;
-  return true;
-}
-
-/** The snapshot's protocol by slug. */
-function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
-  return new Map(protocols.map((p) => [p.slug, p]));
-}
+// The rankability rules — the house rule's categories, version
+// markers, wrapped-or-staked words and exchange prefixes — live in
+// ./ranking.ts now, with the reason each protocol is left out. This
+// module re-exports the two predicates at the top of the file.
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const index = bySlug(snapshot.protocols);
-  const chosen = new Map<string, SnapshotProtocol>();
-  // The watchlist is the floor: every slug in it, whatever the early rule would say.
-  for (const slug of snapshot.watchlist) {
-    const p = index.get(slug);
-    if (p !== undefined) chosen.set(slug, p);
-  }
-  // The early radar: every rankable pre-token protocol below the watchlist
-  // floor, by TVL. Never a replacement for a watchlist row.
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-  for (const p of early) chosen.set(p.slug, p);
-
-  const scored = [...chosen.values()].map((p) => {
-    const { implied, growthPct, growthMult, maturityMult, chainMult, age } = impliedValue(p, snapshot.as_of, model);
-    return { p, implied, growthPct, growthMult, maturityMult, chainMult, age };
-  });
-  scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    mcap_usd: s.p.mcap_usd,
-    listed_at: s.p.listed_at,
-    gecko_id: s.p.gecko_id,
-    symbol: s.p.symbol,
+  // Candidates come from ./ranking.ts — the watchlist floor, then the
+  // early radar below it — scoring from ./weights.ts, order and ranks
+  // from ./ranking.ts. This function only turns a ranked protocol into
+  // the row the board carries.
+  const candidates = collectCandidates(snapshot);
+  const ranked = rankScored(scoreCandidates(candidates.chosen, snapshot.as_of, model));
+  return ranked.map((s) => ({
+    rank: s.rank,
+    slug: s.protocol.slug,
+    name: s.protocol.name,
+    category: s.protocol.category,
+    chains: s.protocol.chains,
+    tvl_usd: s.protocol.tvl_usd,
+    change_7d: s.protocol.change_7d,
+    mcap_usd: s.protocol.mcap_usd,
+    listed_at: s.protocol.listed_at,
+    gecko_id: s.protocol.gecko_id,
+    symbol: s.protocol.symbol,
     token_status: 'pre-token',
-    age_days: s.age,
-    implied_value_usd: s.implied,
+    age_days: s.score.age,
+    implied_value_usd: s.score.implied,
     model: {
       base_multiple: model.base_multiple,
-      growth_pct: s.growthPct,
-      growth_multiplier: round4(s.growthMult),
-      maturity_multiplier: round4(s.maturityMult),
-      chain_multiplier: round4(s.chainMult),
-      age_days: s.age,
+      growth_pct: s.score.growthPct,
+      growth_multiplier: roundTo(s.score.growthMult, 4),
+      maturity_multiplier: roundTo(s.score.maturityMult, 4),
+      chain_multiplier: roundTo(s.score.chainMult, 4),
+      age_days: s.score.age,
     },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
+    farm_steps: farmSteps(s.protocol, s.score.age).map(stepText),
   }));
 }
-
-const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
 export function stepText(step: FarmStep): string {
@@ -518,15 +475,15 @@ export function parseSnapshot(text: string): Snapshot {
 
 /** Why a board is not one the gate will take, or null: coverage, ranks, order, one shared implied value, and farm steps. */
 export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
-  const slugs = new Set(board.map((r) => r.slug));
-  const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
+  // Coverage and the ranks-and-order checks live in ./ranking.ts now;
+  // the farm-step checks stay here, beside the steps they check.
+  const missing = missingWatchlistSlugs(
+    board.map((r) => r.slug),
+    snapshot.watchlist,
+  );
   if (missing.length > 0) return `the board misses ${missing.length} watchlist slug${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 5).join(', ')}`;
-  const ranks = board.map((r) => r.rank).sort((a, b) => a - b);
-  for (let i = 0; i < ranks.length; i++) if (ranks[i] !== i + 1) return `rank ${i + 1} is ${ranks[i]}`;
-  for (let i = 1; i < board.length; i++) if (board[i]!.implied_value_usd > board[i - 1]!.implied_value_usd) return `row ${i + 1} outranks row ${i} on implied value`;
-  if (board.length >= 2 && board[0]!.implied_value_usd === board[board.length - 1]!.implied_value_usd) {
-    return `all ${board.length} rows share the same implied value $${board[0]!.implied_value_usd}: a board that ranks nothing by value is not a ranking`;
-  }
+  const orderIssue = validateBoardOrder(board);
+  if (orderIssue !== null) return orderIssue;
   for (const r of board) {
     const steps = r.farm_steps;
     if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
